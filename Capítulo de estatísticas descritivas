@@ -1,1 +1,279 @@
+---
+title: "02 - Capítulo 3: Estatísticas Descritivas, Índice de Kaitz e Acompanhamento Anual"
+author: "Diogo Fernando Santa Ritta da Silva"
+output:
+  html_document:
+    toc: true
+    toc_depth: 2
+    theme: flatly
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(message = FALSE, warning = FALSE, fig.width = 9, fig.height = 5)
+
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(knitr)
+
+projeto  <- "/Users/diogosantaritta/Monografia /Mercado de Trabalho"
+raiz     <- file.path(projeto, "analise_2012_2025")
+dir_pnad <- file.path(projeto, "dados")
+dir_rds  <- file.path(raiz, "dados")
+out_tab  <- file.path(projeto, "scripts_monografia", "saidas")
+out_fig  <- file.path(projeto, "scripts_monografia", "graficos")
+dir.create(out_tab, recursive = TRUE, showWarnings = FALSE)
+dir.create(out_fig, recursive = TRUE, showWarnings = FALSE)
+
+num <- function(x) suppressWarnings(as.numeric(as.character(x)))
+
+var_pond <- function(x, w) {
+  ok <- is.finite(x) & is.finite(w) & w > 0
+  x <- x[ok]; w <- w[ok]
+  mu <- sum(w * x) / sum(w)
+  sum(w * (x - mu)^2) / sum(w)
+}
+
+grupo_trabalho <- function(pos, cnpj) {
+  dplyr::case_when(
+    pos == 1 ~ "Privados com carteira",
+    pos == 2 ~ "Assalariados sem carteira",
+    pos == 4 ~ "Domésticos sem carteira",
+    pos == 9 & !is.na(cnpj) & cnpj == 2 ~ "Conta própria sem CNPJ",
+    TRUE ~ NA_character_
+  )
+}
+
+siglas <- c(
+  `11`="RO", `12`="AC", `13`="AM", `14`="RR", `15`="PA", `16`="AP", `17`="TO",
+  `21`="MA", `22`="PI", `23`="CE", `24`="RN", `25`="PB", `26`="PE", `27`="AL", `28`="SE", `29`="BA",
+  `31`="MG", `32`="ES", `33`="RJ", `35`="SP", `41`="PR", `42`="SC", `43`="RS",
+  `50`="MS", `51`="MT", `52`="GO", `53`="DF"
+)
+
+macro  <- readRDS(file.path(dir_rds, "macro_trimestral.rds"))
+seccao <- readRDS(file.path(dir_rds, "seccao_2016_2025.rds")) |>
+  dplyr::filter(pos != 6) |>
+  dplyr::left_join(macro |> dplyr::select(ano, tri, indice_ipca), by = c("ano", "tri")) |>
+  dplyr::mutate(
+    renda_real = renda / indice_ipca,
+    lw         = log(renda_real),
+    peso_ano   = peso / 4,
+    setor      = ifelse(grupo == "Privados com carteira", "Formal", "Informal")
+  )
+```
+
+# 1. Tabela 1 (fatos estilizados 2016 e 2025) e demografia (Seção 2.5)
+
+```{r tabela1-demografia}
+# Se seccao_2016_2025.rds ainda nao tiver sexo/raca/esc, le apenas 2016 e 2025 (8 trimestres)
+if (all(c("sexo", "raca", "esc") %in% names(seccao))) {
+  base_16_25 <- seccao |> dplyr::filter(ano %in% c(2016, 2025))
+} else {
+  partes <- list()
+  for (a in c(2016, 2025)) for (t in 1:4) {
+    d <- readRDS(file.path(dir_pnad, sprintf("pnadc_%d_%d.rds", a, t)))
+    m <- macro |> dplyr::filter(ano == a, tri == t)
+    partes[[length(partes) + 1L]] <- as_tibble(d) |>
+      dplyr::transmute(
+        ano = a, tri = t, idade = num(V2009), sexo = num(V2007), raca = num(V2010),
+        esc = num(VD3004), pos = num(VD4009), cnpj = num(V4019),
+        ocupacao = num(VD4002), renda = num(VD4016), peso = num(V1028)
+      ) |>
+      dplyr::filter(idade >= 18, idade <= 54, ocupacao == 1,
+                    is.finite(renda), renda > 0, is.finite(peso), peso > 0) |>
+      dplyr::mutate(
+        grupo      = grupo_trabalho(pos, cnpj),
+        renda_real = renda / m$indice_ipca,
+        peso_ano   = peso / 4
+      ) |>
+      dplyr::filter(!is.na(grupo))
+    rm(d); gc(FALSE)
+  }
+  base_16_25 <- dplyr::bind_rows(partes)
+}
+
+tab1 <- base_16_25 |>
+  dplyr::mutate(
+    grupo3  = ifelse(grupo %in% c("Assalariados sem carteira", "Domésticos sem carteira"),
+                     "Assalariados informais", ifelse(grupo == "Privados com carteira", "Formal (com carteira)", grupo)),
+    em_comp = as.integer(!is.na(esc) & esc >= 5)
+  ) |>
+  dplyr::group_by(grupo3, ano) |>
+  dplyr::summarise(
+    ocupados_mil = sum(peso_ano) / 1000,
+    renda_media  = weighted.mean(renda_real, peso_ano),
+    em_comp_pct  = 100 * weighted.mean(em_comp, peso_ano),
+    idade_media  = weighted.mean(idade, peso_ano),
+    homens_pct   = 100 * weighted.mean(sexo == 1, peso_ano),
+    .groups = "drop"
+  ) |>
+  dplyr::group_by(ano) |>
+  dplyr::mutate(part_pct = 100 * ocupados_mil / sum(ocupados_mil)) |>
+  dplyr::ungroup() |>
+  dplyr::select(grupo3, ano, ocupados_mil, part_pct, renda_media, em_comp_pct, idade_media, homens_pct)
+
+write.csv(tab1, file.path(out_tab, "tabela1_fatos_estilizados.csv"), row.names = FALSE)
+kable(tab1, digits = 1,
+      col.names = c("Categoria", "Ano", "Ocupados (mil)", "Part. (%)", "Renda real (R$)", "EM completo+ (%)", "Idade média", "Homens (%)"))
+
+# Secao 2.5: perfil demografico 2025 (mulheres e pretos+pardos)
+demo_2025 <- base_16_25 |>
+  dplyr::filter(ano == 2025) |>
+  dplyr::group_by(grupo) |>
+  dplyr::summarise(
+    mulheres_pct     = 100 * weighted.mean(sexo == 2, peso_ano),
+    pretos_pardos_pct = 100 * weighted.mean(raca %in% c(2, 4), peso_ano),
+    .groups = "drop"
+  )
+kable(demo_2025, digits = 1, col.names = c("Grupo (2025)", "Mulheres (%)", "Pretos e pardos (%)"))
+```
+
+# 2. Gráfico 1: Variância do log do rendimento real (2016-2025)
+
+```{r grafico1-variancia}
+df_var <- dplyr::bind_rows(
+  seccao |> dplyr::group_by(ano, serie = setor) |> dplyr::summarise(var_lw = var_pond(lw, peso_ano), .groups = "drop"),
+  seccao |> dplyr::group_by(ano) |> dplyr::summarise(serie = "Total", var_lw = var_pond(lw, peso_ano), .groups = "drop")
+)
+write.csv(df_var, file.path(out_tab, "grafico1_variancia_log.csv"), row.names = FALSE)
+
+g1 <- ggplot(df_var, aes(ano, var_lw, color = serie)) +
+  geom_line(linewidth = 1) +
+  geom_point(size = 2) +
+  scale_x_continuous(breaks = 2016:2025) +
+  labs(x = NULL, y = "Variância do log do rendimento real", color = NULL) +
+  theme_minimal(base_size = 11)
+ggsave(file.path(out_fig, "Grafico_1_variancia_log.png"), g1, width = 8.5, height = 4.6, dpi = 300)
+g1
+```
+
+# 3. Gráfico 2 e Tabela A1 (Apêndice A): Índice de Kaitz por UF
+
+```{r kaitz-uf, fig.height=8}
+kaitz <- readRDS(file.path(dir_rds, "kaitz_painel.rds")) |>
+  dplyr::distinct(ano, uf, p50_formal, sm_real, razao50) |>
+  dplyr::mutate(sigla = siglas[as.character(uf)])
+
+g2 <- ggplot(kaitz, aes(ano, razao50)) +
+  geom_line(color = "#2a78d6", linewidth = 0.8) +
+  facet_wrap(~sigla) +
+  scale_x_continuous(breaks = c(2016, 2020, 2024)) +
+  labs(x = NULL, y = "Salário mínimo real / mediana formal real") +
+  theme_minimal(base_size = 10)
+ggsave(file.path(out_fig, "Grafico_2_kaitz_uf.png"), g2, width = 9.5, height = 7.5, dpi = 300)
+g2
+
+tab_a1 <- kaitz |>
+  dplyr::filter(ano == 2016) |>
+  dplyr::mutate(grupo_kaitz = ifelse(razao50 >= median(razao50), "Kaitz alto", "Kaitz baixo")) |>
+  dplyr::arrange(dplyr::desc(razao50)) |>
+  dplyr::select(uf, sigla, p50_formal, razao50, grupo_kaitz)
+
+write.csv(tab_a1, file.path(out_tab, "tabelaA1_kaitz_2016.csv"), row.names = FALSE)
+kable(tab_a1 |> dplyr::select(-uf), digits = 3,
+      col.names = c("UF", "Mediana formal real (R$ dez/2025)", "Índice de Kaitz (2016)", "Grupo"))
+```
+
+# 4. Gráfico 3: Distribuição ponderada em faixas discretas de 0,05 SM (`r`)
+
+```{r grafico3-bunching, fig.width=10, fig.height=4.2}
+ordem_inf <- c("Assalariados sem carteira", "Domésticos sem carteira", "Conta própria sem CNPJ")
+
+bins_df <- seccao |>
+  dplyr::filter(grupo %in% ordem_inf, r >= 0.3, r <= 2.5) |>
+  dplyr::mutate(
+    grupo = factor(grupo, levels = ordem_inf),
+    bin   = floor(r / 0.05) * 0.05 + 0.025
+  ) |>
+  dplyr::group_by(grupo, bin) |>
+  dplyr::summarise(massa = sum(peso), .groups = "drop_last") |>
+  dplyr::mutate(pct = 100 * massa / sum(massa)) |>
+  dplyr::ungroup()
+
+g3 <- ggplot(bins_df, aes(bin, pct)) +
+  annotate("rect", xmin = 1.3, xmax = 1.8, ymin = -Inf, ymax = Inf,
+           fill = "grey85", alpha = 0.55) +
+  geom_col(width = 0.045, fill = "#3b4f66") +
+  geom_vline(xintercept = 1, linetype = "dashed", color = "#b34a2f", linewidth = 0.7) +
+  facet_wrap(~grupo, ncol = 3) +
+  scale_x_continuous(breaks = seq(0.5, 2.5, 0.5)) +
+  labs(
+    x = "Razão rendimento habitual / salário mínimo (faixas de 0,05 SM)",
+    y = "Participação ponderada (%)"
+  ) +
+  theme_minimal(base_size = 10.5)
+
+ggsave(file.path(out_fig, "Grafico_3_bunching_r.png"), g3, width = 10, height = 4.2, dpi = 300)
+g3
+```
+
+# 5. Tabelas 2 e 3: Acompanhamento anual (1ª -> 5ª entrevista)
+
+```{r acompanhamento-anual}
+b6 <- readRDS(file.path(dir_rds, "b6_pares_anuais.rds")) |>
+  dplyr::filter(pos != 6) |>
+  dplyr::mutate(
+    grupo = ifelse(grupo == "Referência com carteira", "Privados com carteira", grupo),
+    valido = !is.na(destino),
+    sem_ocup = valido & destino == "Sem ocupação",
+    ocup_val = valido & !sem_ocup & is.finite(renda1),
+    atinge_905  = ocup_val & renda1 >= exp(-0.10) * sm1,
+    atinge_98   = ocup_val & renda1 >= 0.98 * sm1,
+    atinge_100  = ocup_val & renda1 >= 1.00 * sm1,
+    var_ge_reaj = ocup_val & (renda1 / renda) >= (sm1 / sm0)
+  )
+
+# Tabela 2: cobertura ponderada
+b6_t2 <- dplyr::bind_rows(
+  b6 |> dplyr::filter(grupo == "Privados com carteira") |> dplyr::mutate(cat = "Empregados privados com carteira"),
+  b6 |> dplyr::filter(grupo %in% c("Assalariados sem carteira", "Domésticos sem carteira")) |> dplyr::mutate(cat = "Assalariados informais"),
+  b6 |> dplyr::filter(grupo == "Conta própria sem CNPJ") |> dplyr::mutate(cat = "Conta própria sem CNPJ")
+)
+
+tab2 <- b6_t2 |>
+  dplyr::group_by(cat) |>
+  dplyr::summarise(
+    obs_origem  = dplyr::n(),
+    com_destino = sum(valido),
+    cobertura   = 100 * sum(peso[valido]) / sum(peso),
+    .groups = "drop"
+  )
+kable(tab2, digits = 1, col.names = c("Categoria na origem", "Observações na origem", "Com destino classificável", "Cobertura ponderada (%)"))
+
+# Tabela 3: situacao no ano seguinte (%)
+ordem_t3 <- c("Privados com carteira", "Assalariados sem carteira", "Domésticos sem carteira", "Conta própria sem CNPJ")
+
+tab3 <- b6 |>
+  dplyr::filter(valido) |>
+  dplyr::group_by(grupo) |>
+  dplyr::summarise(
+    N_valido    = dplyr::n(),
+    sem_ocup_p  = 100 * sum(peso[sem_ocup]) / sum(peso),
+    abaixo_905  = 100 * sum(peso[!sem_ocup & !atinge_905]) / sum(peso),
+    atinge_905p = 100 * sum(peso[atinge_905]) / sum(peso),
+    atinge_98p  = 100 * sum(peso[atinge_98]) / sum(peso),
+    atinge_100p = 100 * sum(peso[atinge_100]) / sum(peso),
+    var_ge_reaj = 100 * sum(peso[var_ge_reaj]) / sum(peso),
+    .groups = "drop"
+  ) |>
+  dplyr::rename(sem_ocup = sem_ocup_p, atinge_905 = atinge_905p,
+                atinge_98 = atinge_98p, atinge_100 = atinge_100p) |>
+  dplyr::arrange(match(grupo, ordem_t3))
+
+write.csv(tab3, file.path(out_tab, "tabela3_acompanhamento_anual.csv"), row.names = FALSE)
+kable(tab3, digits = 1,
+      col.names = c("Grupo na origem", "N válido", "Sem ocupação (%)", "Abaixo 90,5% (%)", ">= 90,5% (%)", ">= 98% (%)", ">= 100% (%)", "Var. >= reaj. (%)"))
+
+# Recorte Kaitz alto vs. baixo (corte >= 100% do novo piso)
+tab3_kaitz <- b6 |>
+  dplyr::filter(valido) |>
+  dplyr::left_join(tab_a1 |> dplyr::select(uf, grupo_kaitz), by = "uf") |>
+  dplyr::group_by(grupo, grupo_kaitz) |>
+  dplyr::summarise(atinge_100 = 100 * sum(peso[atinge_100]) / sum(peso), .groups = "drop") |>
+  tidyr::pivot_wider(names_from = grupo_kaitz, values_from = atinge_100) |>
+  dplyr::arrange(match(grupo, ordem_t3))
+
+kable(tab3_kaitz, digits = 1, col.names = c("Grupo na origem", "Kaitz alto (>=100%)", "Kaitz baixo (>=100%)"))
+```
 
