@@ -1,1 +1,349 @@
+---
+title: "01 - Montagem das Bases (PNAD Contínua 2016-2025 e SGS/BCB)"
+author: "Diogo Fernando Santa Ritta da Silva"
+output:
+  html_document:
+    toc: true
+    toc_depth: 2
+    theme: flatly
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(message = FALSE, warning = FALSE)
+
+library(dplyr)
+library(tidyr)
+library(jsonlite)
+library(knitr)
+
+# FALSE: apenas carrega e audita os .rds ja gravados (rapido).
+# TRUE : reconstroi todos os .rds a partir dos 40 microdados PNADc e JSONs do SGS/BCB.
+reconstruir <- FALSE
+num <- function(x) suppressWarnings(as.numeric(as.character(x)))
+
+qponderado <- function(x, w, pr) {
+  ok <- is.finite(x) & is.finite(w) & w > 0
+  x <- x[ok]; w <- w[ok]; o <- order(x); x <- x[o]; w <- w[o]
+  x[which(cumsum(w) / sum(w) >= pr)[1]]
+}
+
+# Trabalho principal: VD4009 (posicao na ocupacao) e V4019 (CNPJ)
+grupo_trabalho <- function(pos, cnpj) {
+  dplyr::case_when(
+    pos == 1 ~ "Privados com carteira",
+    pos == 2 ~ "Assalariados sem carteira",
+    pos == 4 ~ "Domésticos sem carteira",
+    pos == 9 & !is.na(cnpj) & cnpj == 2 ~ "Conta própria sem CNPJ",
+    TRUE ~ NA_character_
+  )
+}
+
+chave <- c("UPA", "V1008", "V1014", "V2007", "V2008", "V20081", "V20082")
+
+data_valida <- function(d, m, a) {
+  txt <- sprintf("%04d-%02d-%02d", a, m, d)
+  dt  <- suppressWarnings(as.Date(txt, "%Y-%m-%d"))
+  !is.na(dt) & a >= 1900 & a <= 2025 & format(dt, "%Y-%m-%d") == txt
+}
+```
+
+# 1. Séries macroeconômicas (SGS/BCB: SM 1619 e IPCA 433)
+
+```{r macro, eval=reconstruir}
+ler_sgs <- function(codigo) {
+  x <- jsonlite::fromJSON(file.path(dir_out, sprintf("sgs_%d.json", codigo)))
+  tibble(data = as.Date(x$data, "%d/%m/%Y"), valor = num(x$valor)) |> dplyr::arrange(data)
+}
+
+mensal <- dplyr::inner_join(
+  ler_sgs(1619) |> dplyr::rename(sm_nominal = valor),
+  ler_sgs(433)  |> dplyr::rename(ipca_pct = valor),
+  by = "data"
+) |>
+  dplyr::arrange(data) |>
+  dplyr::mutate(
+    indice_ipca = cumprod(1 + ipca_pct / 100),
+    indice_ipca = indice_ipca / dplyr::last(indice_ipca), # base dez/2025
+    sm_real     = sm_nominal / indice_ipca,
+    ano         = as.integer(format(data, "%Y")),
+    mes         = as.integer(format(data, "%m")),
+    tri         = (mes - 1L) %/% 3L + 1L
+  ) |>
+  dplyr::filter(ano %in% anos)
+
+stopifnot(nrow(mensal) == 120L)
+
+macro <- mensal |>
+  dplyr::group_by(ano, tri) |>
+  dplyr::summarise(
+    sm_nominal_medio = mean(sm_nominal),
+    sm_referencia    = dplyr::last(sm_nominal),
+    sm_min           = min(sm_nominal),
+    sm_max           = max(sm_nominal),
+    sm_real          = mean(sm_real),
+    indice_ipca      = mean(indice_ipca),
+    .groups = "drop"
+  )
+
+saveRDS(macro, file.path(dir_out, "macro_trimestral.rds"))
+```
+
+# 2. Seção transversal (2016-2025), painel de Kaitz e acompanhamento anual (1ª -> 5ª entrevista)
+
+```{r seccao-kaitz-b6, eval=reconstruir}
+macro <- readRDS(file.path(dir_out, "macro_trimestral.rds"))
+
+seccao_l <- vector("list", length(anos) * 4L)
+ent_l    <- vector("list", length(anos) * 4L)
+paineis  <- vector("list", length(anos))
+idx      <- 0L
+
+for (a in anos) {
+  ano_partes <- vector("list", 4L)
+  for (t in 1:4) {
+    idx <- idx + 1L
+    d <- readRDS(file.path(dir_pnad, sprintf("pnadc_%d_%d.rds", a, t)))
+    m <- macro |> dplyr::filter(ano == a, tri == t)
+
+    z <- as_tibble(d) |>
+      dplyr::transmute(
+        dplyr::across(dplyr::all_of(chave), num),
+        upa      = as.character(UPA),
+        ano      = a,
+        tri      = t,
+        uf       = num(UF),
+        visita   = num(V1016),
+        idade    = num(V2009),
+        sexo     = num(V2007),
+        raca     = num(V2010),
+        esc      = num(VD3004),
+        pos      = num(VD4009),
+        cnpj     = num(V4019),
+        ocupacao = num(VD4002),
+        renda    = num(VD4016),
+        horas    = num(V4039),
+        peso     = num(V1028)
+      )
+
+    oc <- z |>
+      dplyr::filter(
+        idade >= 18, idade <= 54,
+        ocupacao == 1,
+        is.finite(renda), renda > 0,
+        is.finite(peso), peso > 0
+      ) |>
+      dplyr::mutate(
+        grupo = grupo_trabalho(pos, cnpj),
+        sm    = m$sm_referencia,
+        r     = renda / sm
+      ) |>
+      dplyr::filter(!is.na(grupo))
+
+    seccao_l[[idx]] <- oc |>
+      dplyr::select(ano, tri, uf, idade, sexo, raca, esc, pos, cnpj, renda, horas, peso, ocupacao, grupo, sm, r)
+
+    ano_partes[[t]] <- oc |>
+      dplyr::mutate(
+        renda_real = renda / m$indice_ipca,
+        peso_ano   = peso / 4,
+        informal   = grupo != "Privados com carteira"
+      )
+
+    ent_l[[idx]] <- z |>
+      dplyr::filter(visita %in% c(1, 5)) |>
+      dplyr::group_by(dplyr::across(dplyr::all_of(c("visita", chave)))) |>
+      dplyr::mutate(chave_unica = dplyr::n() == 1L) |>
+      dplyr::ungroup() |>
+      dplyr::mutate(
+        chave_valida = data_valida(V2008, V20081, V20082) & chave_unica &
+          V2007 %in% c(1, 2) & is.finite(UPA) & is.finite(V1008) & is.finite(V1014)
+      ) |>
+      dplyr::select(ano, tri, dplyr::all_of(chave), visita, uf, idade, pos, cnpj, ocupacao, renda, peso, chave_valida)
+
+    rm(d, z, oc); gc(FALSE)
+  }
+
+  aa <- dplyr::bind_rows(ano_partes)
+  ref_uf <- aa |>
+    dplyr::filter(grupo == "Privados com carteira") |>
+    dplyr::group_by(uf) |>
+    dplyr::summarise(
+      p50_formal = qponderado(renda_real, peso_ano, 0.5),
+      p90_formal = qponderado(renda_real, peso_ano, 0.9),
+      .groups = "drop"
+    )
+
+  aa_full <- dplyr::bind_rows(
+    aa |> dplyr::mutate(grupo_k = ifelse(grupo == "Privados com carteira", "Referência com carteira", grupo)),
+    aa |> dplyr::filter(informal) |> dplyr::mutate(grupo_k = "Informais agregado")
+  )
+
+  sm_real_ano <- mean(macro$sm_real[macro$ano == a])
+  paineis[[a - min(anos) + 1L]] <- aa_full |>
+    dplyr::group_by(ano, uf, grupo = grupo_k) |>
+    dplyr::summarise(
+      n_observacoes    = dplyr::n(),
+      n_upas           = dplyr::n_distinct(upa),
+      n_trimestres     = dplyr::n_distinct(tri),
+      massa            = sum(peso_ano),
+      renda_media_real = weighted.mean(renda_real, peso_ano),
+      .groups = "drop"
+    ) |>
+    dplyr::left_join(ref_uf, by = "uf") |>
+    dplyr::mutate(
+      sm_real        = sm_real_ano,
+      razao50        = sm_real / p50_formal,
+      razao90        = sm_real / p90_formal,
+      kaitz50        = log(razao50),
+      kaitz90        = log(razao90),
+      celula_pequena = n_observacoes < 100
+    )
+}
+
+seccao <- dplyr::bind_rows(seccao_l)
+kaitz_painel <- dplyr::bind_rows(paineis) |> dplyr::arrange(ano, uf, grupo)
+
+saveRDS(seccao, file.path(dir_out, "seccao_2016_2025.rds"))
+saveRDS(kaitz_painel, file.path(dir_out, "kaitz_painel.rds"))
+
+# Pares anuais (1a -> 5a entrevista, trimestres com SM constante)
+estaveis <- macro |> dplyr::filter(sm_min == sm_max)
+pares_an <- list()
+for (i in seq_len(length(ent_l) - 4L)) {
+  z0 <- ent_l[[i]]; z1 <- ent_l[[i + 4L]]
+  a0 <- z0$ano[1]; t0 <- z0$tri[1]
+  m0 <- estaveis |> dplyr::filter(ano == a0, tri == t0)
+  m1 <- estaveis |> dplyr::filter(ano == a0 + 1L, tri == t0)
+  if (nrow(m0) != 1L || nrow(m1) != 1L) next
+
+  origem <- z0 |>
+    dplyr::mutate(grupo = grupo_trabalho(pos, cnpj)) |>
+    dplyr::filter(
+      visita == 1, idade >= 18, idade <= 54, !is.na(grupo),
+      ocupacao == 1, is.finite(renda), renda > 0, is.finite(peso), peso > 0
+    ) |>
+    dplyr::mutate(sm0 = m0$sm_referencia, sm1 = m1$sm_referencia) |>
+    dplyr::filter(abs(log(renda / sm0)) <= 0.10)
+
+  destino <- z1 |>
+    dplyr::filter(visita == 5, chave_valida) |>
+    dplyr::select(dplyr::all_of(chave), idade1 = idade, pos1 = pos, cnpj1 = cnpj,
+                  ocupacao1 = ocupacao, renda1 = renda) |>
+    dplyr::mutate(reencontrado = TRUE)
+
+  pares_an[[length(pares_an) + 1L]] <- origem |>
+    dplyr::left_join(destino, by = chave, relationship = "many-to-one") |>
+    dplyr::mutate(
+      reencontrado   = dplyr::coalesce(reencontrado, FALSE) & chave_valida,
+      idade_coerente = reencontrado & is.finite(idade1) & (idade1 - idade) %in% 0:2,
+      destino = dplyr::case_when(
+        !idade_coerente ~ NA_character_,
+        ocupacao1 == 2 ~ "Sem ocupação",
+        ocupacao1 == 1 & is.finite(renda1) & renda1 >= 0 & renda1 < exp(-0.10) * sm1 ~ "Abaixo da faixa",
+        ocupacao1 == 1 & is.finite(renda1) & renda1 >= exp(-0.10) * sm1 ~ "Próximo ou acima",
+        TRUE ~ NA_character_
+      )
+    )
+}
+b6_pares <- dplyr::bind_rows(pares_an)
+saveRDS(b6_pares, file.path(dir_out, "b6_pares_anuais.rds"))
+rm(seccao_l, ent_l, paineis, pares_an); gc(FALSE)
+```
+
+# 3. Painel curto de transições adjacentes (`pares_todos.rds` e `pares_evento_2016_2025.rds`)
+
+```{r painel-curto, eval=reconstruir}
+ler_trim <- function(ano, tri, origem) {
+  d <- readRDS(file.path(dir_pnad, sprintf("pnadc_%d_%d.rds", ano, tri))) |>
+    as_tibble() |>
+    dplyr::transmute(
+      Ano = num(Ano), Trimestre = num(Trimestre),
+      dplyr::across(dplyr::all_of(chave), num),
+      UF = num(UF), V1016 = num(V1016), V1028 = num(V1028),
+      V2009 = num(V2009), V2010 = num(V2010), VD3004 = num(VD3004),
+      VD4002 = num(VD4002), VD4009 = num(VD4009), VD4010 = num(VD4010),
+      VD4016 = num(VD4016), V4019 = num(V4019), V4039 = num(V4039)
+    ) |>
+    dplyr::filter(V2008 != 99, V20081 != 99, V20082 != 9999) |>
+    dplyr::add_count(dplyr::across(dplyr::all_of(chave))) |>
+    dplyr::filter(n == 1L) |>
+    dplyr::select(-n)
+  if (origem) d <- d |> dplyr::filter(V1016 %in% 1:4)
+  d
+}
+
+grade_ev <- dplyr::bind_rows(
+  tibble(ano0 = 2016:2025, tri0 = 1, ano1 = 2016:2025, tri1 = 2, transicao = "T1->T2"),
+  tibble(ano0 = 2016:2025, tri0 = 2, ano1 = 2016:2025, tri1 = 3, transicao = "T2->T3"),
+  tibble(ano0 = 2016:2025, tri0 = 3, ano1 = 2016:2025, tri1 = 4, transicao = "T3->T4"),
+  tibble(ano0 = 2016:2024, tri0 = 4, ano1 = 2017:2025, tri1 = 1, transicao = "T4->T1")
+)
+
+pares_ev_l <- vector("list", nrow(grade_ev))
+pares_did_l <- list()
+
+for (i in seq_len(nrow(grade_ev))) {
+  g  <- grade_ev[i, ]
+  t0 <- ler_trim(g$ano0, g$tri0, TRUE)
+  t1 <- ler_trim(g$ano1, g$tri1, FALSE)
+  jj <- dplyr::inner_join(t0, t1, by = chave, suffix = c("_0", "_1")) |>
+    dplyr::filter(V1016_1 == V1016_0 + 1)
+
+  pares_ev_l[[i]] <- jj |>
+    dplyr::transmute(
+      ano0 = g$ano0, tri0 = g$tri0, ano1 = g$ano1, tri1 = g$tri1,
+      transicao = g$transicao, uf = UF_0, idade = V2009_0,
+      pos = VD4009_0, cnpj = V4019_0, renda = VD4016_0, renda1 = VD4016_1,
+      peso = V1028_0, ocupacao = VD4002_0, ocupacao1 = VD4002_1,
+      escolaridade = VD3004_0, setor = VD4010_0, horas = V4039_0, sexo = V2007
+    )
+
+  if (g$transicao == "T4->T1" || (g$transicao == "T2->T3" && !(g$ano0 %in% c(2020, 2023)))) {
+    pares_did_l[[length(pares_did_l) + 1L]] <- jj |>
+      dplyr::mutate(ano0 = g$ano0, tipo = ifelse(g$transicao == "T4->T1", "janeiro", "placebo"))
+  }
+  rm(t0, t1, jj); gc(FALSE)
+}
+
+pares_evento <- dplyr::bind_rows(pares_ev_l)
+pares_todos  <- dplyr::bind_rows(pares_did_l)
+
+saveRDS(pares_evento, file.path(dir_out, "pares_evento_2016_2025.rds"))
+saveRDS(pares_todos,  file.path(dir_pnad, "pares_todos.rds"))
+rm(pares_ev_l, pares_did_l); gc(FALSE)
+```
+
+# 4. Auditoria das bases gravadas
+
+```{r auditoria}
+arquivos <- tibble(
+  Base = c(
+    "macro_trimestral.rds",
+    "seccao_2016_2025.rds",
+    "kaitz_painel.rds",
+    "b6_pares_anuais.rds",
+    "pares_todos.rds",
+    "pares_evento_2016_2025.rds"
+  ),
+  Caminho = c(
+    file.path(dir_out, "macro_trimestral.rds"),
+    file.path(dir_out, "seccao_2016_2025.rds"),
+    file.path(dir_out, "kaitz_painel.rds"),
+    file.path(dir_out, "b6_pares_anuais.rds"),
+    file.path(dir_pnad, "pares_todos.rds"),
+    file.path(dir_out, "pares_evento_2016_2025.rds")
+  )
+) |>
+  dplyr::rowwise() |>
+  dplyr::mutate(
+    Existe    = file.exists(Caminho),
+    Linhas    = ifelse(Existe, nrow(readRDS(Caminho)), NA_integer_),
+    Colunas   = ifelse(Existe, ncol(readRDS(Caminho)), NA_integer_),
+    TamanhoMB = ifelse(Existe, round(file.info(Caminho)$size / 1024^2, 2), NA_real_)
+  ) |>
+  dplyr::ungroup() |>
+  dplyr::select(-Caminho)
+
+kable(arquivos, format.args = list(big.mark = ".", decimal.mark = ","))
+```
 
