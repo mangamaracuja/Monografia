@@ -1,1 +1,512 @@
+---
+title: "03 - Capítulo 4: Diferença em Diferenças, Dose-Resposta, Robustez e Heterogeneidade"
+author: "Diogo Fernando Santa Ritta da Silva"
+output:
+  html_document:
+    toc: true
+    toc_depth: 2
+    theme: flatly
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(message = FALSE, warning = FALSE, fig.width = 9, fig.height = 4.8)
+
+library(dplyr)
+library(tidyr)
+library(fixest)
+library(ggplot2)
+library(knitr)
+
+projeto <- "/Users/diogosantaritta/Monografia /Mercado de Trabalho"
+raiz    <- file.path(projeto, "analise_2012_2025")
+out_tab <- file.path(projeto, "scripts_monografia", "saidas")
+out_fig <- file.path(projeto, "scripts_monografia", "graficos")
+dir.create(out_tab, recursive = TRUE, showWarnings = FALSE)
+dir.create(out_fig, recursive = TRUE, showWarnings = FALSE)
+
+num <- function(x) suppressWarnings(as.numeric(as.character(x)))
+
+# Trabalho principal: VD4009 (posicao) e V4019 (CNPJ)
+grupo_trabalho <- function(pos, cnpj) {
+  dplyr::case_when(
+    pos == 1 ~ "Privados com carteira",
+    pos == 2 ~ "Assalariados sem carteira",
+    pos == 4 ~ "Domésticos sem carteira",
+    pos == 9 & !is.na(cnpj) & cnpj == 2 ~ "Conta própria sem CNPJ",
+    TRUE ~ NA_character_
+  )
+}
+
+informais_agregado <- c("Assalariados sem carteira", "Domésticos sem carteira")
+t_crit <- qt(0.975, df = 9)
+```
+
+# 1. Base canônica (18 a 54 anos, trabalho principal) e Apêndice B
+
+```{r base}
+macro <- readRDS(file.path(raiz, "dados", "macro_trimestral.rds")) |>
+  dplyr::select(ano, tri, sm_referencia)
+
+pt <- readRDS(file.path(projeto, "dados", "pares_todos.rds")) |> as_tibble()
+
+p <- pt |>
+  dplyr::transmute(
+    ano0         = num(Ano_0),
+    tri0         = num(Trimestre_0),
+    ano1         = num(Ano_1),
+    tri1         = num(Trimestre_1),
+    tipo         = as.character(tipo),
+    uf           = num(UF_0),
+    upa          = as.character(UPA),
+    idade        = num(V2009_0),
+    sexo         = num(V2007),
+    pos          = num(VD4009_0),
+    cnpj         = num(V4019_0),
+    ocup0        = num(VD4002_0),
+    ocup1        = num(VD4002_1),
+    renda        = num(VD4016_0),
+    renda1       = num(VD4016_1),
+    peso         = num(V1028_0),
+    escolaridade = num(VD3004_0),
+    horas        = num(V4039_0),
+    horas1       = num(V4039_1)
+  ) |>
+  dplyr::filter(
+    ano0 >= 2016, ano1 <= 2025,
+    idade >= 18, idade <= 54,
+    ocup0 == 1,
+    is.finite(peso), peso > 0,
+    is.finite(renda), renda > 0
+  ) |>
+  dplyr::left_join(macro |> dplyr::rename(sm0 = sm_referencia), by = c("ano0" = "ano", "tri0" = "tri")) |>
+  dplyr::left_join(macro |> dplyr::rename(sm1 = sm_referencia), by = c("ano1" = "ano", "tri1" = "tri")) |>
+  dplyr::mutate(
+    grupo   = grupo_trabalho(pos, cnpj),
+    regiao  = factor(uf %/% 10, levels = 1:5,
+                     labels = c("Norte", "Nordeste", "Sudeste", "Sul", "Centro-Oeste")),
+    r       = renda / sm0,
+    dlsm    = log(sm1 / sm0),
+    perto   = abs(log(r)) <= 0.10,
+    acima   = r >= 1.3 & r <= 1.8,
+    dlw     = dplyr::if_else(is.finite(renda1) & renda1 > 0, log(renda1 / renda), NA_real_),
+    dlw_win = dplyr::if_else(ocup1 == 1 & is.finite(renda1) & renda1 > 0,
+                             pmax(pmin(log(renda1 / renda), 1), -1), NA_real_),
+    dlh     = dplyr::if_else(is.finite(horas) & horas > 0 & is.finite(horas1) & horas1 > 0,
+                             log(horas1 / horas), NA_real_),
+    evento  = paste0(ano0, "T", tri0, "_", ano1, "T", tri1),
+    janeiro = as.integer(tipo == "janeiro"),
+    idade2  = idade^2,
+    sexo_f  = factor(sexo),
+    esc_f   = factor(escolaridade)
+  ) |>
+  dplyr::filter(!is.na(grupo))
+
+rm(pt); gc(FALSE)
+
+dlsm_bar <- mean(p$dlsm[p$janeiro == 1], na.rm = TRUE)
+
+prep <- function(grupos, sem_atip = FALSE, filtro_fn = NULL) {
+  a <- p |> dplyr::filter(grupo %in% grupos, perto | acima, is.finite(dlw))
+  if (sem_atip) a <- a |> dplyr::filter(!(ano1 %in% c(2020, 2021, 2023)))
+  if (!is.null(filtro_fn)) a <- filtro_fn(a)
+  a |> dplyr::mutate(perto = as.integer(perto), dlsm_c = dlsm - dlsm_bar)
+}
+
+extrai <- function(m, padrao) {
+  ct <- coeftable(m)
+  i <- grep(padrao, rownames(ct))[1]
+  tibble(n = nobs(m), est = ct[i, 1], ep = ct[i, 2], t = ct[i, 3], p = ct[i, 4])
+}
+
+estrelas <- function(pv) ifelse(pv < 0.01, "***", ifelse(pv < 0.05, "**", ifelse(pv < 0.10, "*", "")))
+
+f_did  <- dlw ~ perto + perto:janeiro + idade + idade2 + sexo_f + esc_f + regiao | evento
+f_dose <- dlw ~ perto + perto:janeiro + perto:janeiro:dlsm_c + idade + idade2 + sexo_f + esc_f + regiao | evento
+
+# Tabela B1 (Apendice B): 17 eventos
+tab_b1 <- p |>
+  dplyr::group_by(evento, tipo, sm0, sm1, dlsm) |>
+  dplyr::summarise(N = dplyr::n(), .groups = "drop") |>
+  dplyr::mutate(var_log_pct = 100 * dlsm) |>
+  dplyr::arrange(evento)
+
+kable(tab_b1 |> dplyr::select(evento, tipo, sm0, sm1, var_log_pct, N), digits = 2,
+      col.names = c("Evento", "Tipo", "SM origem", "SM destino", "Var. log (%)", "Pares (N)"))
+```
+
+# 2. Tabela 4: Estatísticas descritivas do painel curto
+
+```{r tabela4}
+grupos_t4 <- list(
+  "Privados com carteira"  = "Privados com carteira",
+  "Assalariados informais" = informais_agregado,
+  "Conta própria sem CNPJ" = "Conta própria sem CNPJ"
+)
+
+tab4 <- dplyr::bind_rows(lapply(names(grupos_t4), function(nm) {
+  prep(grupos_t4[[nm]]) |>
+    dplyr::mutate(faixa = ifelse(perto == 1, "Perto", "Acima")) |>
+    dplyr::group_by(faixa) |>
+    dplyr::summarise(
+      N            = dplyr::n(),
+      idade_media  = weighted.mean(idade, peso),
+      mulheres_pct = 100 * weighted.mean(sexo == 2, peso),
+      em_comp_pct  = 100 * weighted.mean(!is.na(escolaridade) & escolaridade >= 5, peso),
+      horas_sem    = weighted.mean(horas, peso, na.rm = TRUE),
+      norte_ne_pct = 100 * weighted.mean(regiao %in% c("Norte", "Nordeste"), peso),
+      .groups = "drop"
+    ) |>
+    dplyr::mutate(Grupo = paste0(nm, " (", faixa, ")")) |>
+    dplyr::arrange(dplyr::desc(faixa)) |>
+    dplyr::select(Grupo, N, idade_media, mulheres_pct, em_comp_pct, horas_sem, norte_ne_pct)
+}))
+
+kable(tab4, digits = 1,
+      col.names = c("Grupo e faixa", "N", "Idade média", "Mulheres (%)", "EM completo+ (%)", "Horas/sem.", "Norte/NE (%)"))
+```
+
+# 3. Tabela 5: DiD principal, sem 2020/21/23 e dose-resposta
+
+```{r tabela5}
+grupos_t5 <- list(
+  "Privados com carteira"     = "Privados com carteira",
+  "Assalariados informais"    = informais_agregado,
+  "Assalariados sem carteira" = "Assalariados sem carteira",
+  "Domésticos sem carteira"   = "Domésticos sem carteira",
+  "Conta própria sem CNPJ"    = "Conta própria sem CNPJ"
+)
+
+tab5 <- dplyr::bind_rows(lapply(names(grupos_t5), function(nm) {
+  g  <- grupos_t5[[nm]]
+  m1 <- feols(f_did,  data = prep(g, FALSE), weights = ~peso, cluster = ~upa + ano0)
+  m2 <- feols(f_did,  data = prep(g, TRUE),  weights = ~peso, cluster = ~upa + ano0)
+  m3 <- feols(f_dose, data = prep(g, FALSE), weights = ~peso, cluster = ~upa + ano0)
+  r1 <- extrai(m1, "^perto:janeiro$")
+  r2 <- extrai(m2, "^perto:janeiro$")
+  r3 <- extrai(m3, "dlsm_c")
+  tibble(
+    Categoria     = nm,
+    N             = r1$n,
+    DiD           = sprintf("%.4f%s (%.4f)", r1$est, estrelas(r1$p), r1$ep),
+    Sem_20_21_23  = sprintf("%.4f%s (%.4f)", r2$est, estrelas(r2$p), r2$ep),
+    Dose_resposta = sprintf("%.4f%s (%.4f)", r3$est, estrelas(r3$p), r3$ep)
+  )
+}))
+
+write.csv(tab5, file.path(out_tab, "tabela5_did_principal.csv"), row.names = FALSE)
+kable(tab5, col.names = c("Grupo ocupacional", "N (base)", "DiD principal", "Sem 2020/21/23", "Dose-resposta (D)"))
+```
+
+# 4. Gráficos 4 e 5: Estudo de eventos e dose-resposta anual
+
+```{r grafico4-event-study}
+pe <- readRDS(file.path(raiz, "dados", "pares_evento_2016_2025.rds")) |>
+  dplyr::filter(
+    idade >= 18, idade <= 54, ocupacao == 1,
+    is.finite(peso), peso > 0, is.finite(renda), renda > 0
+  ) |>
+  dplyr::left_join(macro |> dplyr::rename(sm0 = sm_referencia), by = c("ano0" = "ano", "tri0" = "tri")) |>
+  dplyr::left_join(macro |> dplyr::rename(sm1 = sm_referencia), by = c("ano1" = "ano", "tri1" = "tri")) |>
+  dplyr::mutate(
+    grupo  = grupo_trabalho(pos, cnpj),
+    r      = renda / sm0,
+    perto  = as.integer(abs(log(r)) <= 0.10),
+    acima  = r >= 1.3 & r <= 1.8,
+    dlw    = dplyr::if_else(is.finite(renda1) & renda1 > 0, log(renda1 / renda), NA_real_),
+    evento = paste0(ano0, "T", tri0, "_", ano1, "T", tri1),
+    regiao = factor(uf %/% 10, levels = 1:5,
+                    labels = c("Norte", "Nordeste", "Sudeste", "Sul", "Centro-Oeste")),
+    idade2 = idade^2, sexo_f = factor(sexo), esc_f = factor(escolaridade)
+  ) |>
+  dplyr::filter(
+    grupo %in% informais_agregado, perto == 1 | acima, is.finite(dlw),
+    !(ano0 %in% c(2020, 2023) | ano1 %in% c(2020, 2023))
+  )
+
+pe$transicao <- factor(pe$transicao, levels = c("T3->T4", "T1->T2", "T2->T3", "T4->T1"))
+m_es  <- feols(dlw ~ perto + perto:transicao + idade + idade2 + sexo_f + esc_f + regiao | evento,
+               data = pe, weights = ~peso, cluster = ~uf + ano0)
+ct_es <- coeftable(m_es)
+
+tab_es <- tibble(
+  transicao = factor(c("T1->T2", "T2->T3", "T3->T4", "T4->T1"),
+                     levels = c("T1->T2", "T2->T3", "T3->T4", "T4->T1")),
+  N_total   = nobs(m_es),
+  coef_pts  = 100 * c(ct_es["perto:transicaoT1->T2", 1], ct_es["perto:transicaoT2->T3", 1], 0, ct_es["perto:transicaoT4->T1", 1]),
+  ep_pts    = 100 * c(ct_es["perto:transicaoT1->T2", 2], ct_es["perto:transicaoT2->T3", 2], 0, ct_es["perto:transicaoT4->T1", 2]),
+  t         = c(ct_es["perto:transicaoT1->T2", 3], ct_es["perto:transicaoT2->T3", 3], NA, ct_es["perto:transicaoT4->T1", 3])
+) |>
+  dplyr::mutate(lo = coef_pts - t_crit * ep_pts, hi = coef_pts + t_crit * ep_pts,
+                reajuste = transicao == "T4->T1")
+
+write.csv(tab_es, file.path(out_tab, "event_study_18_54.csv"), row.names = FALSE)
+kable(tab_es |> dplyr::select(transicao, N_total, coef_pts, ep_pts, t), digits = 2,
+      col.names = c("Transição", "N", "Coef. (pts log)", "EP", "t"))
+
+g4 <- ggplot(tab_es, aes(transicao, coef_pts)) +
+  geom_hline(yintercept = 0, color = "grey60") +
+  geom_linerange(aes(ymin = lo, ymax = hi), linewidth = 1.2, color = "#2a78d6") +
+  geom_point(size = 3.2, color = ifelse(tab_es$reajuste, "#b34a2f", "#2a78d6")) +
+  labs(x = "Transição de trimestre", y = "Prêmio perto - acima (pontos log., vs. T3->T4)") +
+  theme_minimal(base_size = 11)
+ggsave(file.path(out_fig, "Grafico_4_event_study_18_54.png"), g4, width = 8, height = 4.8, dpi = 300)
+g4
+
+# Controles trimestrais alternativos
+tab_ctrl <- dplyr::bind_rows(lapply(c("T1->T2", "T2->T3", "T3->T4"), function(tr) {
+  dd <- pe |> dplyr::filter(transicao %in% c("T4->T1", tr)) |>
+    dplyr::mutate(janeiro = as.integer(transicao == "T4->T1"))
+  m <- feols(dlw ~ perto + perto:janeiro + idade + idade2 + sexo_f + esc_f + regiao | evento,
+             data = dd, weights = ~peso, cluster = ~uf + ano0)
+  r <- extrai(m, "^perto:janeiro$")
+  tibble(Controle = tr, N = r$n, DiD_pts = 100 * r$est, EP_pts = 100 * r$ep, t = r$t, p = r$p)
+}))
+kable(tab_ctrl, digits = 2)
+```
+
+```{r grafico5-dose-anual}
+a_ano <- prep(informais_agregado, FALSE) |>
+  dplyr::mutate(
+    janeiro_ano = factor(ifelse(janeiro == 1, paste0("J", ano1), "placebo"),
+                         levels = c("placebo", paste0("J", 2017:2025)))
+  )
+
+m_ano  <- feols(dlw ~ perto + perto:janeiro_ano + idade + idade2 + sexo_f + esc_f + regiao | evento,
+                data = a_ano, weights = ~peso, cluster = ~upa + ano0)
+ct_ano <- coeftable(m_ano)
+linhas <- rownames(ct_ano)[grepl("perto:janeiro_anoJ", rownames(ct_ano))]
+
+coefs_ano <- tibble(
+  ano      = as.integer(sub("perto:janeiro_anoJ", "", linhas)),
+  coef_pts = 100 * ct_ano[linhas, "Estimate"],
+  ep_pts   = 100 * ct_ano[linhas, "Std. Error"]
+) |>
+  dplyr::left_join(p |> dplyr::filter(janeiro == 1) |> dplyr::distinct(ano1, dlsm), by = c("ano" = "ano1")) |>
+  dplyr::mutate(reajuste_log = 100 * dlsm, lo = coef_pts - t_crit * ep_pts, hi = coef_pts + t_crit * ep_pts)
+
+write.csv(coefs_ano, file.path(out_tab, "grafico5_9_eventos_log.csv"), row.names = FALSE)
+
+g5 <- ggplot(coefs_ano, aes(reajuste_log, coef_pts)) +
+  geom_hline(yintercept = 0, color = "grey60") +
+  geom_linerange(aes(ymin = lo, ymax = hi), color = "#2a78d6", linewidth = 0.9) +
+  geom_point(size = 2.8, color = "#2a78d6") +
+  geom_smooth(method = "lm", se = FALSE, color = "#b34a2f", linetype = "dashed", linewidth = 0.7) +
+  geom_text(aes(label = ano), vjust = -0.9, size = 3, color = "grey25") +
+  labs(x = "Reajuste nominal de janeiro (variação logarítmica, %)",
+       y = "DiD de janeiro (pontos log., vs. placebo)") +
+  theme_minimal(base_size = 11)
+ggsave(file.path(out_fig, "Grafico_5_dose_resposta_log.png"), g5, width = 8, height = 4.8, dpi = 300)
+g5
+```
+
+# 5. Tabela 6: Robustez, Wild Cluster Bootstrap e destinos no mínimo exato
+
+```{r tabela6-robustez}
+a_ai <- prep(informais_agregado, FALSE)
+
+mods_t6 <- list(
+  "Base (UPA e ano de origem)"              = feols(f_did, data = a_ai, weights = ~peso, cluster = ~upa + ano0),
+  "Sem anos atípicos (2020, 2021 e 2023)"   = feols(f_did, data = prep(informais_agregado, TRUE), weights = ~peso, cluster = ~upa + ano0),
+  "Cluster apenas por UPA"                  = feols(f_did, data = a_ai, weights = ~peso, cluster = ~upa),
+  "Cluster apenas por evento"               = feols(f_did, data = a_ai, weights = ~peso, cluster = ~evento),
+  "Winsorização em ±1 ponto log."           = feols(dlw_win ~ perto + perto:janeiro + idade + idade2 + sexo_f + esc_f + regiao | evento,
+                                                    data = a_ai, weights = ~peso, cluster = ~upa + ano0),
+  "Efeitos fixos de Região × Evento"        = feols(dlw ~ perto + perto:janeiro + idade + idade2 + sexo_f + esc_f | regiao^evento,
+                                                    data = a_ai, weights = ~peso, cluster = ~upa + ano0),
+  "Controle adicional de variação de horas" = feols(dlw ~ perto + perto:janeiro + dlh + idade + idade2 + sexo_f + esc_f + regiao | evento,
+                                                    data = dplyr::filter(a_ai, is.finite(dlh)), weights = ~peso, cluster = ~upa + ano0)
+)
+
+tab6 <- dplyr::bind_rows(lapply(names(mods_t6), function(nm) {
+  m  <- mods_t6[[nm]]
+  rp <- extrai(m, "^perto$")
+  rj <- extrai(m, "^perto:janeiro$")
+  tibble(
+    Especificacao = nm, N = rj$n,
+    perto         = sprintf("%.4f%s (%.4f)", rp$est, estrelas(rp$p), rp$ep),
+    perto_janeiro = sprintf("%.4f%s (%.4f)", rj$est, estrelas(rj$p), rj$ep)
+  )
+}))
+write.csv(tab6, file.path(out_tab, "tabela7_robustez.csv"), row.names = FALSE)
+kable(tab6, col.names = c("Especificação", "N", "perto (EP)", "perto × janeiro (EP)"))
+
+# Wild cluster bootstrap (pesos de Webb, B = 999)
+fit_cl <- feols(f_did, data = a_ai, weights = ~peso, cluster = ~ano0)
+fit_h0 <- feols(dlw ~ perto + idade + idade2 + sexo_f + esc_f + regiao | evento, data = a_ai, weights = ~peso)
+t_obs  <- coeftable(fit_cl)["perto:janeiro", "t value"]
+
+set.seed(20261122)
+y0 <- predict(fit_h0); r0 <- residuals(fit_h0)
+G  <- unique(a_ai$ano0); B <- 999
+webb_pts <- c(-sqrt(3/2), -1, -sqrt(1/2), sqrt(1/2), 1, sqrt(3/2))
+t_webb <- numeric(B)
+for (b in seq_len(B)) {
+  ww <- sample(webb_pts, length(G), replace = TRUE)[match(a_ai$ano0, G)]
+  a_ai$yb <- y0 + ww * r0
+  fb <- feols(yb ~ perto + perto:janeiro + idade + idade2 + sexo_f + esc_f + regiao | evento,
+              data = a_ai, weights = ~peso, cluster = ~ano0)
+  t_webb[b] <- coeftable(fb)["perto:janeiro", "t value"]
+}
+cat(sprintf("Wild cluster bootstrap (Webb, B = %d): t_obs = %.3f | p-valor = %.4f\n",
+            B, t_obs, mean(abs(t_webb) >= abs(t_obs))))
+
+# Exatamente 1 SM e sem setor publico (VD4009 == 2)
+a_ex <- p |>
+  dplyr::filter(grupo %in% informais_agregado, is.finite(dlw)) |>
+  dplyr::mutate(exato = as.integer(renda == sm0)) |>
+  dplyr::filter(exato == 1 | acima)
+m_ex   <- feols(dlw ~ exato + exato:janeiro + idade + idade2 + sexo_f + esc_f + regiao | evento,
+                data = a_ex, weights = ~peso, cluster = ~upa + ano0)
+m_priv <- feols(f_did, data = prep("Assalariados sem carteira", FALSE, function(x) dplyr::filter(x, pos == 2)),
+                weights = ~peso, cluster = ~upa + ano0)
+
+dplyr::bind_rows(
+  extrai(m_ex, "exato:janeiro") |> dplyr::mutate(Teste = "Exatamente 1 SM (assalariados informais)"),
+  extrai(m_priv, "^perto:janeiro$") |> dplyr::mutate(Teste = "Sem setor público (VD4009 = 2)")
+) |> dplyr::select(Teste, n, est, ep, t, p) |> kable(digits = 4)
+```
+
+```{r destinos-minimo}
+d6 <- p |>
+  dplyr::filter(
+    grupo %in% c("Assalariados sem carteira", "Domésticos sem carteira", "Conta própria sem CNPJ"),
+    is.finite(dlw), renda1 > 0, !is.na(sm1),
+    abs(renda / sm0 - 1) <= 0.02
+  ) |>
+  dplyr::mutate(
+    parado      = abs(renda1 / renda - 1) <= 0.02,
+    novo_minimo = !parado & (abs(renda1 / sm1 - 1) <= 0.02),
+    destino     = dplyr::case_when(parado ~ "Parado", novo_minimo ~ "Novo mínimo", TRUE ~ "Outro"),
+    periodo     = ifelse(janeiro == 1, "Janeiro", "Placebo")
+  )
+
+tab_dest <- d6 |>
+  dplyr::group_by(grupo, periodo, destino) |>
+  dplyr::summarise(n = dplyr::n(), w = sum(peso), .groups = "drop") |>
+  dplyr::group_by(grupo, periodo) |>
+  dplyr::mutate(N = sum(n), pct = 100 * w / sum(w)) |>
+  dplyr::ungroup() |>
+  dplyr::select(grupo, periodo, N, destino, pct) |>
+  tidyr::pivot_wider(names_from = destino, values_from = pct, values_fill = 0) |>
+  dplyr::select(grupo, periodo, N, Parado, `Novo mínimo`, Outro)
+
+tab_dif <- dplyr::bind_rows(lapply(c("Assalariados sem carteira", "Domésticos sem carteira", "Conta própria sem CNPJ"), function(g) {
+  dd <- d6 |> dplyr::filter(grupo == g) |> dplyr::mutate(y_parado = as.integer(parado) * 100)
+  m  <- feols(y_parado ~ janeiro + idade + idade2 + sexo_f + esc_f + regiao | ano0,
+              data = dd, weights = ~peso, cluster = ~upa + ano0)
+  c1 <- coeftable(m)["janeiro", ]
+  tibble(Categoria = g, N = nobs(m), Dif_pp = c1[1], EP = c1[2], p = c1[4])
+}))
+
+kable(tab_dest, digits = 1)
+kable(tab_dif, digits = 3)
+```
+
+# 6. Tabela C1 (Apêndice C): Heterogeneidade pela Fração de Afetados estadual (2016)
+
+```{r tabela7-fa}
+seccao16 <- readRDS(file.path(raiz, "dados", "seccao_2016_2025.rds")) |>
+  dplyr::filter(ano == 2016, pos != 6, idade >= 18, idade <= 54, is.finite(renda), renda > 0, is.finite(peso), peso > 0) |>
+  dplyr::mutate(afetado = as.integer(renda >= 880 & renda < 937))
+
+grupos_fa <- list(
+  "Privados com carteira"     = "Privados com carteira",
+  "Assalariados informais"    = informais_agregado,
+  "Assalariados sem carteira" = "Assalariados sem carteira",
+  "Conta própria sem CNPJ"    = "Conta própria sem CNPJ"
+)
+
+f_fa <- dlw ~ perto + perto:janeiro + perto:FA_z + janeiro:FA_z + perto:janeiro:FA_z +
+  idade + idade2 + sexo_f + esc_f | evento + uf
+
+tab_fa <- dplyr::bind_rows(lapply(names(grupos_fa), function(nm) {
+  g <- grupos_fa[[nm]]
+  fa_uf <- seccao16 |>
+    dplyr::filter(grupo %in% g) |>
+    dplyr::group_by(uf) |>
+    dplyr::summarise(FA = weighted.mean(afetado, peso), .groups = "drop") |>
+    dplyr::mutate(FA_z = (FA - mean(FA)) / sd(FA))
+
+  dd <- prep(g, FALSE) |> dplyr::left_join(fa_uf, by = "uf")
+  m  <- feols(f_fa, data = dd, weights = ~peso, cluster = ~upa + ano0)
+  r2 <- extrai(m, "^perto:janeiro$")
+  r5 <- extrai(m, "perto:janeiro:FA_z|perto:FA_z:janeiro")
+
+  tibble(
+    Grupo   = nm,
+    N       = r2$n,
+    FA_2016 = sprintf("%.4f (%.4f)", mean(fa_uf$FA), sd(fa_uf$FA)),
+    Beta2   = sprintf("%.4f%s (%.4f)", r2$est, estrelas(r2$p), r2$ep),
+    Beta5   = sprintf("%.4f%s (%.4f)", r5$est, estrelas(r5$p), r5$ep),
+    p_beta5 = r5$p
+  )
+}))
+
+write.csv(tab_fa, file.path(out_tab, "tabela7_fracao_afetados_2016.csv"), row.names = FALSE)
+kable(tab_fa, digits = 3,
+      col.names = c("Grupo", "N", "FA 2016: média (DP)", "DiD na média (beta_2)", "Tripla (beta_5)", "p-valor"))
+```
+
+# 7. Tabela 7 (Seção 4.4): Heterogeneidade por jornada semanal e gênero
+
+```{r tabela8-jornada-genero}
+recortes_t8 <- list(
+  list("Assalariados informais (total)",        informais_agregado,          NULL),
+  list("Assalariados sem carteira (todas)",     "Assalariados sem carteira", NULL),
+  list("Domésticos sem carteira",               "Domésticos sem carteira",   NULL),
+  list("Assalariados informais, jornada >=40h", informais_agregado,          function(x) dplyr::filter(x, horas >= 40)),
+  list("Assalariados sem carteira, >=40h",      "Assalariados sem carteira", function(x) dplyr::filter(x, horas >= 40)),
+  list("Assalariados informais, jornada <40h",  informais_agregado,          function(x) dplyr::filter(x, horas < 40)),
+  list("Assalariados sem carteira, <40h",       "Assalariados sem carteira", function(x) dplyr::filter(x, horas < 40)),
+  list("Assalariados informais, mulheres",      informais_agregado,          function(x) dplyr::filter(x, sexo == 2)),
+  list("Assalariados informais, homens",        informais_agregado,          function(x) dplyr::filter(x, sexo == 1)),
+  list("Privados com carteira, >=40h (ref.)",   "Privados com carteira",     function(x) dplyr::filter(x, horas >= 40))
+)
+
+tab8 <- dplyr::bind_rows(lapply(recortes_t8, function(rc) {
+  dd <- prep(rc[[2]], FALSE, rc[[3]])
+  m1 <- feols(f_did,  data = dd, weights = ~peso, cluster = ~upa + ano0)
+  m2 <- feols(f_dose, data = dd, weights = ~peso, cluster = ~upa + ano0)
+  r1 <- extrai(m1, "^perto:janeiro$")
+  r2 <- extrai(m2, "dlsm_c")
+  tibble(
+    Recorte       = rc[[1]],
+    N             = r1$n,
+    DiD           = sprintf("%.4f%s (%.4f)", r1$est, estrelas(r1$p), r1$ep),
+    Dose_resposta = sprintf("%.4f%s (%.4f)", r2$est, estrelas(r2$p), r2$ep)
+  )
+}))
+write.csv(tab8, file.path(out_tab, "tabela9_jornada_genero.csv"), row.names = FALSE)
+kable(tab8, col.names = c("Grupo ou recorte", "N", "DiD (perto × janeiro)", "Dose-resposta (D)"))
+
+# Testes conjuntos de tripla interacao
+b_tripla <- p |>
+  dplyr::filter(grupo %in% c(informais_agregado, "Conta própria sem CNPJ"),
+                perto | acima, is.finite(dlw)) |>
+  dplyr::mutate(
+    perto   = as.integer(perto),
+    assal   = as.integer(grupo != "Conta própria sem CNPJ"),
+    horas40 = as.integer(horas >= 40),
+    mulher  = as.integer(sexo == 2)
+  )
+
+a_t  <- b_tripla |> dplyr::filter(assal == 1)
+m_t1 <- feols(dlw ~ perto + perto:janeiro + perto:assal + perto:janeiro:assal +
+                idade + idade2 + sexo_f + esc_f + regiao | evento^assal,
+              data = b_tripla, weights = ~peso, cluster = ~upa + ano0)
+m_t2 <- feols(dlw ~ perto + perto:janeiro + perto:mulher + perto:janeiro:mulher +
+                idade + idade2 + sexo_f + esc_f + regiao | evento^mulher,
+              data = a_t, weights = ~peso, cluster = ~upa + ano0)
+m_t3 <- feols(dlw ~ perto + perto:janeiro + perto:horas40 + perto:janeiro:horas40 +
+                idade + idade2 + sexo_f + esc_f + regiao | evento^horas40,
+              data = a_t, weights = ~peso, cluster = ~upa + ano0)
+
+tab_tripla <- dplyr::bind_rows(
+  extrai(m_t1, "perto:janeiro:assal")   |> dplyr::mutate(Teste = "Assalariados informais vs. Conta própria"),
+  extrai(m_t2, "perto:janeiro:mulher")  |> dplyr::mutate(Teste = "Mulheres vs. Homens (assalariados informais)"),
+  extrai(m_t3, "perto:janeiro:horas40") |> dplyr::mutate(Teste = "Jornada >=40h vs. <40h (assalariados informais)")
+) |> dplyr::select(Teste, N = n, Est = est, EP = ep, t, p)
+
+kable(tab_tripla, digits = 4)
+```
 
